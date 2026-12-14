@@ -3,4 +3,5 @@ database.sqlite
 config.json
 .env
 *.log
+artefacts
 .git

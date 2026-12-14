@@ -11,17 +11,32 @@ services:
       - OPENAI_APIKEY=${OPENAI_APIKEY}
       - OPENAI_ORG=${OPENAI_ORG}
       - OPENAI_PROJECT=${OPENAI_PROJECT}
-      - FIRECRAWL_APIKEY=${FIRECRAWL_APIKEY}
+      - EXA_APIKEY=${EXA_APIKEY}
       - RESEND_APIKEY=${RESEND_APIKEY}
       - RESEND_FROM=${RESEND_FROM}
+      - IMAP_HOST=${IMAP_HOST}
+      - IMAP_PORT=${IMAP_PORT}
+      - IMAP_USER=${IMAP_USER}
+      - IMAP_PASSWORD=${IMAP_PASSWORD}
+      - IMAP_TLS=${IMAP_TLS}
       - INBOUND_EMAIL_PORT=${INBOUND_EMAIL_PORT}
       - INBOUND_EMAIL_CHANNEL_ID=${INBOUND_EMAIL_CHANNEL_ID}
       - TEXPOSIT_BASE_URL=${TEXPOSIT_BASE_URL}
       - SKIP_CC_GATE=${SKIP_CC_GATE}
+      - AUTONOMY_ENABLED=${AUTONOMY_ENABLED}
+      - AUTONOMY_DRY_RUN=${AUTONOMY_DRY_RUN}
+      - ARTEFACT_PORT=${ARTEFACT_PORT:-3002}
+      - ARTEFACT_BASE_URL=${ARTEFACT_BASE_URL}
+      - ARTEFACT_ADMIN_USER_IDS=${ARTEFACT_ADMIN_USER_IDS}
     ports:
       - "3001:3001"
+      # Artefact web server: never public directly. The reverse proxy (see README) is the public entry point.
+      # ARTEFACT_BIND = 127.0.0.1 for a proxy on the host, or the docker bridge IP (172.17.0.1) for a proxy in a container.
+      - "${ARTEFACT_BIND:-127.0.0.1}:${ARTEFACT_PORT:-3002}:${ARTEFACT_PORT:-3002}"
     volumes:
       - db-data:/app/data
+      - artefacts-data:/app/artefacts
 
 volumes:
   db-data:
+  artefacts-data:

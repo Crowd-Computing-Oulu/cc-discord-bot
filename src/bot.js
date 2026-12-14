@@ -2,9 +2,16 @@ import { Client, GatewayIntentBits, Events, SlashCommandBuilder, Partials, Chann
 import moment from 'moment-timezone';
 import { REST, Routes } from 'discord.js';
 import db from './database.js';
-import { respondTo, respondToDM, shouldRespondWithGranite, scheduleNightlyCompaction } from './ai.js';
+import { respondTo, respondToDM, scheduleNightlyCompaction, noteInContext } from './ai.js';
+import { decideTurnForMessage, isTaggedDiscordMessage } from './turnTaking.js';
+import { ingestEmail, pollInboxIfDue, INGEST_STATUS } from './email-inbox.js';
+import { normalizeWebhookPayload } from './email-parse.js';
+import { deliverInboundEmail } from './email-delivery.js';
 import express from 'express';
 import * as texposit from './texposit.js';
+import { startArtefactServer } from './artefact-server.js';
+import { tickAutonomy } from './autonomy.js';
+import { describeReplyToOwnMessage } from './ownMessages.js';
 
 const { Reminder, RepeatReminder, ScheduledTask, ChannelSummary, BotMemory, initialize, Op } = db;
 
@@ -44,14 +51,6 @@ function extractPaperIdentifier(content) {
   }
   return null;
 }
-
-const CONVERSATIONAL_DEPTH = 4;
-
-// Matches an explicit "@sissy" text-mention (as opposed to just her name
-// appearing in conversation, e.g. "sissy would love this" — people talk
-// about her by name often without addressing her, so plain name mentions
-// go through the turn-taking judge instead of auto-bypassing it).
-const NAME_MENTION_RE = /@sissy\b/i;
 
 // ─── Discord client ───────────────────────────────────────────────────────────
 await initialize();
@@ -317,6 +316,14 @@ setInterval(async () => {
       await task.destroy();
     } catch (e) { console.error('Scheduled task failed:', e.message); }
   }
+
+  // Inbound email: IMAP poll, self-throttled to once per POLL_INTERVAL_MS (not awaited,
+  // so a slow mail server never delays reminders)
+  pollInboxIfDue(relayInboundEmail).catch(e => console.error('Email poll failed:', e.message));
+
+  // Autonomous wake (Sissy's own time): self-scheduled and self-guarded, not awaited
+  // so a multi-minute session never delays reminders. tickAutonomy handles its own errors.
+  tickAutonomy(client);
 }, 5000);
 
 // Simple next-run computation for repeating reminders
@@ -350,6 +357,8 @@ client.on('messageCreate', async message => {
   if (isDM) {
     if (!DM_WHITELIST.includes(message.author.username)) return;
     try {
+      const dmTurn = await decideTurnForMessage(message, client.user);
+      if (!dmTurn.talk) return;
       await message.channel.sendTyping();
       const typingInterval = setInterval(() => message.channel.sendTyping().catch(() => {}), 8000);
       const { imageUrls, files } = parseAttachments(message);
@@ -362,6 +371,8 @@ client.on('messageCreate', async message => {
           imageUrls,
           attachments: files,
           discordClient: client,
+          dmChannelId: message.channelId,
+          replyNote: await describeReplyToOwnMessage(message, client.user.id),
         });
       } finally {
         clearInterval(typingInterval);
@@ -378,14 +389,7 @@ client.on('messageCreate', async message => {
   // ── Channel handling ──
   const guestUser = !isCC(message.member);
 
-  const directMention = message.mentions.users.has(CLIENT_ID) ||
-    NAME_MENTION_RE.test(message.cleanContent);
-
-  const isReplyToBot = message.reference?.messageId
-    ? await message.channel.messages.fetch(message.reference.messageId)
-        .then(ref => ref.author.id === client.user.id)
-        .catch(() => false)
-    : false;
+  const directMention = isTaggedDiscordMessage(message, client.user);
 
   // ── Paper link auto-detection (runs independently of mention/heuristic) ──
   const paperIdentifier = extractPaperIdentifier(message.cleanContent);
@@ -419,23 +423,13 @@ client.on('messageCreate', async message => {
     return;
   }
 
-  if (!directMention && !isReplyToBot) {
-    let recentMsgs = [];
-    try {
-      const recent = await message.channel.messages.fetch({ limit: CONVERSATIONAL_DEPTH + 1 });
-      const sorted = [...recent.values()].reverse();
-      recentMsgs = sorted.map(m => ({ name: m.author.username, message: m.cleanContent }));
-    } catch (_) {}
-
-    try {
-      const shouldReply = await shouldRespondWithGranite(recentMsgs, message.cleanContent);
-      if (!shouldReply) return;
-    } catch (e) {
-      // Judge is unreachable — stay silent rather than defaulting to an
-      // unsolicited reply (she should err quiet, not chatty, when uncertain).
-      console.error('Granite turn-taking error:', e.message);
-      return;
-    }
+  try {
+    const turn = await decideTurnForMessage(message, client.user);
+    if (!turn.talk) return;
+  } catch (e) {
+    // Could not read the channel context: a direct tag still gets an answer, anything else stays quiet.
+    console.error('Turn-taking failed:', e.message);
+    if (!directMention) return;
   }
 
   try {
@@ -459,6 +453,7 @@ client.on('messageCreate', async message => {
         attachments: files,
         discordClient: client,
         isGuest: guestUser,
+        replyNote: await describeReplyToOwnMessage(message, client.user.id),
       });
     } finally {
       clearInterval(typingInterval);
@@ -856,12 +851,11 @@ client.on('interactionCreate', async interaction => {
       const path = interaction.options.getString('path');
       const content = interaction.options.getString('content');
       try {
-        // Whole-file replace, via the same validated edits pipeline as
-        // targeted patches (see applyEdits in texposit.js) — 'write' is a
-        // real edit type on TeXposit's side, not a separate raw overwrite.
+        // Whole-file replace (or create); writeFile() handles TeXposit's rule that
+        // its 'write' edit only works on new/empty files.
         const uuid = await texposit.resolveProjectUuid(discordUserId, project);
-        await texposit.applyEdits(discordUserId, uuid, [{ file: path, type: 'write', replace: content }]);
-        await interaction.reply({ content: `Updated \`${path}\`.`, ephemeral: true });
+        const result = await texposit.writeFile(discordUserId, uuid, path, content);
+        await interaction.reply({ content: result.changed ? `Updated \`${path}\`.` : `\`${path}\` already had that content.`, ephemeral: true });
       } catch (e) {
         await interaction.reply({ content: texpositErrorMessage(e), ephemeral: true });
       }
@@ -875,7 +869,7 @@ function texpositErrorMessage(e) {
   if (e.status === 401) return 'Your TeXposit connection was revoked. Use `/texposit connect` to reconnect.';
   if (e.status === 409) return 'TeXposit hiccupped but your connection is still valid — try that again.';
   if (e.status === 403) return `Not allowed: ${e.message}`;
-  if (e.status === 404) return 'Project or file not found — check `/texposit projects`.';
+  if (e.status === 404) return `${e.message} Check \`/texposit projects\`.`;
   return `TeXposit error: ${e.message}`;
 }
 
@@ -894,39 +888,18 @@ const INBOUND_NOTIFY_CHANNEL = process.env.INBOUND_EMAIL_CHANNEL_ID;
 const app = express();
 app.use(express.json());
 
+// Relays a stored email to the requester's Discord channel/DM (or the notify channel).
+// The email text is only displayed, never fed to the model as a prompt.
+const relayInboundEmail = ({ record, outbound }) =>
+  deliverInboundEmail({ client, email: record, outbound, notifyChannelId: INBOUND_NOTIFY_CHANNEL, noteInContext });
+
 app.post('/email/inbound', async (req, res) => {
   try {
-    const { from, subject, text, html } = req.body;
-    const fromAddress = (typeof from === 'string' ? from : from?.email) || 'unknown';
-    const fromName = typeof from === 'object' ? (from?.name || null) : null;
-    const body = text || html?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
-
-    const email = await db.InboundEmail.create({
-      fromAddress,
-      fromName,
-      subject: subject || '(no subject)',
-      body,
-      receivedAt: new Date(),
-      read: false,
-    });
-
-    // Process email in background — don't wait for response
-    (async () => {
-      try {
-        const sender = fromName ? `${fromName} <${fromAddress}>` : fromAddress;
-        const prompt = `[SYSTEM: new inbound email]\n\nFrom: ${sender}\nSubject: ${email.subject}\n\n${body}\n\nYou received this email. Act on it: reply with send_email, make TeXposit edits, send Discord messages, or take other appropriate action.`;
-        await respondTo({
-          channelId: 'email_inbound',
-          userId: null,
-          input: prompt,
-          discordClient: client,
-        });
-      } catch (e) {
-        console.error('Inbound email AI handler error:', e.message);
-      }
-    })();
-
-    res.status(200).json({ ok: true, id: email.id });
+    const result = await ingestEmail(normalizeWebhookPayload(req.body));
+    if (result.status === INGEST_STATUS.STORED) {
+      relayInboundEmail(result).catch(e => console.error('Inbound email relay error:', e.message));
+    }
+    res.status(200).json({ ok: true, status: result.status, id: result.record?.id });
   } catch (e) {
     console.error('Inbound email webhook error:', e.message);
     res.status(500).json({ error: e.message });
@@ -936,3 +909,6 @@ app.post('/email/inbound', async (req, res) => {
 app.listen(INBOUND_PORT, () => {
   console.log(`Inbound email webhook listening on port ${INBOUND_PORT}`);
 });
+
+// ─── Artefact web server (separate port/origin from the webhook above) ───────
+startArtefactServer();
