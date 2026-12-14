@@ -12,7 +12,9 @@
 
 export const MODEL_MAIN = 'google/gemini-4-hydrogen';
 export const MAIN_REASONING_EFFORT = 'low';
-export const MAIN_MAX_TOKENS = 4096;
+// Big enough for a whole web app inside one create_artefact call (up to the 1 MiB file limit would be more,
+// but ~30k tokens covers a full single-file game). Billed only for tokens actually produced.
+export const MAIN_MAX_TOKENS = 32000;
 export const MAIN_TOOL_CHOICE = 'auto';
 
 export function buildMainChatRequest(messages, tools) {

@@ -346,7 +346,12 @@ function getCoreMemoryBlock() {
 
 const MAX_LOOPS = 8;
 
+// finish_reason when the model ran out of output tokens; its tool call (if any) is cut off mid-JSON.
+const FINISH_REASON_LENGTH = 'length';
+const TRUNCATED_REPLY_NOTE = "that came out too big for me to write in one go, sorry. try asking for something smaller?";
+
 export const LOOP_STOP_REASONS = {
+  OUTPUT_TRUNCATED: 'output_truncated',
   ANSWERED: 'answered',
   MAX_LOOPS: 'max_loops',
   STOP_TOOL: 'stop_tool',
@@ -391,6 +396,13 @@ async function runToolLoop({ messages, tools, executor, maxLoops, maxTotalTokens
 
     const hasToolCalls = choice.message.tool_calls && choice.message.tool_calls.length > 0;
     console.log(`[loop ${loopCount}] finish_reason=${choice.finish_reason} tool_calls=${hasToolCalls} tokens=${tokensUsed} content=${String(choice.message.content || '').slice(0, 80)}`);
+
+    if (choice.finish_reason === FINISH_REASON_LENGTH && (hasToolCalls || !choice.message.content)) {
+      console.error(`[loop ${loopCount}] output truncated at max_tokens; dropping the cut-off ${hasToolCalls ? 'tool call' : 'reply'}`);
+      finalText = TRUNCATED_REPLY_NOTE;
+      stopReason = LOOP_STOP_REASONS.OUTPUT_TRUNCATED;
+      break;
+    }
 
     if (!hasToolCalls) {
       finalText = choice.message.content || '';

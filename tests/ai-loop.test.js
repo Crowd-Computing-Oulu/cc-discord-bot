@@ -70,6 +70,24 @@ describe('respondTo (shared tool loop)', () => {
     assert.match(toolMessage.content, /"success":true/);
   });
 
+  test('a reply cut off by max_tokens (finish_reason=length) is not run as a tool call and tells the user instead of staying silent', async () => {
+    const cutOffToolCall = toolCalls(['memory_write', '{"key":"facts/cut","value":"<html>half a game'])
+    cutOffToolCall.data.choices[0].finish_reason = 'length';
+    scriptModel(cutOffToolCall);
+    const reply = await ask('make me a huge game');
+    console.log('  reply:', reply, '| model calls:', requests.length);
+    assert.match(reply, /too big for me to write in one go/);
+    assert.equal(requests.length, 1);
+    assert.equal(await BotMemory.findByPk('facts/cut'), null);
+  });
+
+  test('an empty reply with finish_reason=length also gets the explanation, not null', async () => {
+    const emptyCutOff = answer('');
+    emptyCutOff.data.choices[0].finish_reason = 'length';
+    scriptModel(emptyCutOff);
+    assert.match(await ask('write a novel'), /too big for me to write in one go/);
+  });
+
   test('think tags are stripped from the answer', async () => {
     scriptModel(answer('<think>should I?</think>Yes.'));
     assert.equal(await ask('well?'), 'Yes.');
